@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+set -e
+
+# -----------------------------------------------------------------------------
+# mchostserverown
+# 5-6 step self-hosted Minecraft server launcher + live terminal dashboard
+# -----------------------------------------------------------------------------
+
+# Resolve the repository directory. An explicitly provided MCHOST_DIR wins.
+# Otherwise prefer ~/mc-instant-host, but also work when run from a cloned
+# checkout or through a symlink created by setup.sh.
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+    SRC_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    if [[ "$SOURCE" != /* ]]; then
+        SOURCE="$SRC_DIR/$SOURCE"
+    fi
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+if [[ -n "${MCHOST_DIR:-}" ]]; then
+    REPO_DIR="$MCHOST_DIR"
+else
+    REPO_DIR="${HOME:-$PWD}/mc-instant-host"
+    if [[ ! -f "$REPO_DIR/control_panel.py" ]]; then
+        if [[ -f "$SCRIPT_DIR/control_panel.py" ]]; then
+            REPO_DIR="$SCRIPT_DIR"
+        elif [[ -f "$PWD/control_panel.py" && -f "$PWD/mchostserverown" ]]; then
+            REPO_DIR="$PWD"
+        fi
+    fi
+fi
+
+REPO_DIR="${REPO_DIR/#\~/${HOME:-$PWD}}"
+mkdir -p "$REPO_DIR"
+
+# Optional safe world backup utilities (backup / backups / restore).
+case "${1:-}" in
+    backup)
+        shift
+        exec python3 "$REPO_DIR/world_backup.py" backup "$@"
+        ;;
+    backups|list-backups)
+        shift
+        exec python3 "$REPO_DIR/world_backup.py" list "$@"
+        ;;
+    restore)
+        shift
+        exec python3 "$REPO_DIR/world_backup.py" restore "$@"
+        ;;
+    backup-help)
+        shift
+        exec python3 "$REPO_DIR/world_backup.py" help
+        ;;
+    curseforge|curseforge-install|add-mod|add-plugin|plugin)
+        shift
+        exec python3 "$REPO_DIR/curseforge_install.py" "$@"
+        ;;
+esac
+
+SESSION_FILE="$REPO_DIR/.session_active"
+HOST_READY_FILE="$REPO_DIR/.host_ready"
+LIVE_LOG="$REPO_DIR/.mc_live.log"
+SERVER_DIR="$REPO_DIR/server"
+SERVER_PID=""
+
+START_TS=0
+REFRESH_SECONDS="${MCHOST_REFRESH_SECONDS:-2}"
+CPU_PREV_TOTAL=-1
+CPU_PREV_IDLE=-1
+
+num() {
+    local value="${1:-0}"
+    if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+        value=0
+    fi
+    printf '%s' "$value"
+}
+
+clear_screen() {
+    clear 2>/dev/null || printf '\033c'
+}
+
+stop_server() {
+    local pid="${SERVER_PID:-}"
+    [[ -n "$pid" ]] || return 0
+
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+    SERVER_PID=""
+    return 0
+}
+
+# ------------------------------ Telemetry ------------------------------------
+
+mem_kb() {
+    local key="$1"
+    local value=""
+
+    if [[ -r /proc/meminfo ]]; then
+        value="$(awk -v k="$key:" '$1==k {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    fi
+    value="$(num "${value:-0}")"
+    printf '%s' "$value"
+}
+
+read_cpu_ticks() {
+    local _ user nice system idle iowait irq softirq steal _rest
+    local total=0
+    local idle_total=0
+
+    if [[ -r /proc/stat ]]; then
+        if read -r _ user nice system idle iowait irq softirq steal _rest < /proc/stat; then
+            user="$(num "${user:-0}")"
+            nice="$(num "${nice:-0}")"
+            system="$(num "${system:-0}")"
+            idle="$(num "${idle:-0}")"
+            iowait="$(num "${iowait:-0}")"
+            irq="$(num "${irq:-0}")"
+            softirq="$(num "${softirq:-0}")"
+            steal="$(num "${steal:-0}")"
+            total=$((user + nice + system + idle + iowait + irq + softirq + steal))
+            idle_total=$((idle + iowait))
+        fi
+    fi
+
+    printf '%s %s\n' "$total" "$idle_total"
+}
+
+connected_players() {
+    local log="$1"
+    local line name
+    local join_re='([A-Za-z0-9_]{1,16})[[:space:]]+joined[[:space:]]+the[[:space:]]+game'
+    local logged_in_re='([A-Za-z0-9_]{1,16})(\[[^]]*\])?[[:space:]]+logged[[:space:]]+in'
+    local leave_re='([A-Za-z0-9_]{1,16})(\[[^]]*\])?[[:space:]]+(left[[:space:]]+the[[:space:]]+game|disconnected|logged[[:space:]]+out)'
+    local -A players=()
+
+    if [[ ! -f "$log" ]]; then
+        printf 'None'
+        return 0
+    fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $join_re ]]; then
+            name="${BASH_REMATCH[1]}"
+            players["$name"]=1
+        elif [[ "$line" =~ $logged_in_re ]]; then
+            name="${BASH_REMATCH[1]}"
+            players["$name"]=1
+        elif [[ "$line" =~ $leave_re ]]; then
+            name="${BASH_REMATCH[1]}"
+            unset "players[$name]"
+        fi
+    done < "$log"
+
+    if ((${#players[@]} == 0)); then
+        printf 'None'
+        return 0
+    fi
+
+    local output=""
+    for name in "${!players[@]}"; do
+        if [[ -n "$output" ]]; then
+            output+=", "
+        fi
+        output+="$name"
+    done
+    printf '%s' "$output"
+    return 0
+}
+
+ping_info() {
+    local log="$1"
+    local ping_line=""
+
+    if [[ -f "$log" ]]; then
+        ping_line="$(grep -Ei 'ping|latency' "$log" 2>/dev/null | tail -n 1 || true)"
+    fi
+
+    if [[ -n "$ping_line" ]]; then
+        printf '%s' "$ping_line"
+    else
+        printf 'No ping/latency output detected; server core/plugin does not output ping automatically.'
+    fi
+}
+
+render_dashboard() {
+    local uptime elapsed hours minutes seconds
+    local total idle dt di
+    local total_kb avail_kb used_mb total_mb
+    local players ping recent
+    local now status
+
+    now="$(date +%s 2>/dev/null || printf '0')"
+    now="$(num "$now")"
+    if ((START_TS > 0 && now >= START_TS)); then
+        elapsed=$((now - START_TS))
+    else
+        elapsed=0
+    fi
+    hours=$((elapsed / 3600))
+    minutes=$(((elapsed % 3600) / 60))
+    seconds=$((elapsed % 60))
+    printf -v uptime '%02d:%02d:%02d' "$hours" "$minutes" "$seconds"
+
+    total=0
+    idle=0
+    read -r total idle <<< "$(read_cpu_ticks)" || true
+    total="$(num "$total")"
+    idle="$(num "$idle")"
+
+    local cpu_pct=0
+    if ((CPU_PREV_TOTAL >= 0)); then
+        dt=$((total - CPU_PREV_TOTAL))
+        di=$((idle - CPU_PREV_IDLE))
+        if ((dt > 0)); then
+            cpu_pct=$((100 * (dt - di) / dt))
+            if ((cpu_pct < 0)); then
+                cpu_pct=0
+            fi
+            if ((cpu_pct > 100)); then
+                cpu_pct=100
+            fi
+        fi
+    fi
+    CPU_PREV_TOTAL=$total
+    CPU_PREV_IDLE=$idle
+
+    total_kb="$(mem_kb MemTotal)"
+    avail_kb="$(mem_kb MemAvailable)"
+    if ((avail_kb == 0)); then
+        avail_kb="$(mem_kb MemFree)"
+    fi
+    if ((avail_kb > total_kb)); then
+        avail_kb=$total_kb
+    fi
+    used_mb=$(((total_kb - avail_kb) / 1024))
+    total_mb=$((total_kb / 1024))
+    if ((used_mb < 0)); then
+        used_mb=0
+    fi
+
+    players="$(connected_players "$LIVE_LOG")"
+    ping="$(ping_info "$LIVE_LOG")"
+
+    recent=""
+    if [[ -f "$LIVE_LOG" ]]; then
+        recent="$(tail -n 12 "$LIVE_LOG" 2>/dev/null || true)"
+    fi
+
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        status="RUNNING"
+    else
+        status="STOPPED"
+    fi
+
+    clear_screen
+    printf '%s\n' '============================================================'
+    printf '%s\n' ' mchostserverown - live Minecraft server dashboard'
+    printf '%s\n' '============================================================'
+    printf 'Server Status & PID : %s (PID %s)\n' "$status" "${SERVER_PID:-unknown}"
+    printf 'Uptime              : %s\n' "$uptime"
+    printf 'RAM Usage           : %s MB / %s MB\n' "$used_mb" "$total_mb"
+    printf 'CPU Usage           : %s%%\n' "$cpu_pct"
+    printf 'Connected Players   : %s\n' "$players"
+    printf 'Ping / Latency      : %s\n' "$ping"
+    printf '%s\n' '------------------------------------------------------------'
+    printf '%s\n' 'Recent server log:'
+    if [[ -n "$recent" ]]; then
+        printf '%s\n' "$recent"
+    else
+        printf '%s\n' '(no log output yet)'
+    fi
+    printf '%s\n' '------------------------------------------------------------'
+    printf '%s\n' 'Press Ctrl+C to stop the server and return to your terminal.'
+}
+
+# ------------------------------- Stages --------------------------------------
+
+if [[ ! -f "$SESSION_FILE" ]]; then
+    # Stage A: no login/session yet.
+    clear_screen
+    printf '%s\n' '============================================================'
+    printf '%s\n' '              mchostserverown has started pls login'
+    printf '%s\n' '============================================================'
+    printf '%s\n' 'Type -login to open the browser control panel.'
+    printf '%s\n' 'Type -exit, exit, or quit to leave.'
+    printf '\n'
+
+    while true; do
+        printf '> '
+        if ! IFS= read -r answer; then
+            printf '\nGoodbye.\n'
+            exit 0
+        fi
+
+        case "$answer" in
+            -login)
+                python3 "$REPO_DIR/control_panel.py"
+                break
+                ;;
+            -exit|exit|quit)
+                printf 'Goodbye.\n'
+                exit 0
+                ;;
+            *)
+                printf '%s\n' 'Unrecognized input. Type -login to login, or -exit / exit / quit to quit.'
+                ;;
+        esac
+    done
+elif [[ ! -f "$HOST_READY_FILE" ]]; then
+    # Stage B: signed in; complete Create Domain + World Creator in browser.
+    python3 "$REPO_DIR/control_panel.py"
+else
+    # Stage C: world/domain ready; launch server + live telemetry.
+    rm -f "$HOST_READY_FILE"
+
+    mkdir -p "$SERVER_DIR"
+    : > "$LIVE_LOG"
+
+    cd "$SERVER_DIR"
+
+    if [[ -f start.sh ]]; then
+        chmod +x start.sh 2>/dev/null || true
+        ./start.sh >> "$LIVE_LOG" 2>&1 &
+    elif [[ -f server.jar ]]; then
+        java -Xms1G -Xmx2G -XX:+UseG1GC -jar server.jar --nogui >> "$LIVE_LOG" 2>&1 &
+    elif [[ -f PocketMine-MP.phar ]]; then
+        php PocketMine-MP.phar >> "$LIVE_LOG" 2>&1 &
+    else
+        printf '%s\n' "No start.sh or server.jar found in $SERVER_DIR. Run ./setup.sh first." >&2
+        exit 1
+    fi
+
+    SERVER_PID=$!
+    START_TS="$(date +%s 2>/dev/null || printf '0')"
+    START_TS="$(num "$START_TS")"
+
+    trap 'stop_server; exit 0' INT TERM
+
+    while kill -0 "$SERVER_PID" 2>/dev/null; do
+        render_dashboard || true
+        sleep "$REFRESH_SECONDS" || true
+    done
+
+    render_dashboard || true
+    stop_server
+fi

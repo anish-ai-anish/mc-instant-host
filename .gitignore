@@ -1,0 +1,17 @@
+# Runtime server data
+server/
+uploads/
+backups/
+.admin_creds
+.curseforge_api_key
+.session_active
+.domain_config.json
+.host_ready
+.mc_live.log
+*.log
+*.phar
+*.jar
+
+# Python cache
+__pycache__/
+*.py[cod]
