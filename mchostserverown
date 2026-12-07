@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -e
 
+if (( BASH_VERSINFO[0] < 4 )); then
+    printf '%s\n' 'mchostserverown needs Bash 4 or newer. On macOS, run: brew install bash' >&2
+    exit 1
+fi
+
 # -----------------------------------------------------------------------------
 # mchostserverown
 # 5-6 step self-hosted Minecraft server launcher + live terminal dashboard
@@ -39,23 +44,23 @@ mkdir -p "$REPO_DIR"
 case "${1:-}" in
     backup)
         shift
-        exec python3 "$REPO_DIR/world_backup.py" backup "$@"
+        exec "$PYTHON_CMD" "$REPO_DIR/world_backup.py" backup "$@"
         ;;
     backups|list-backups)
         shift
-        exec python3 "$REPO_DIR/world_backup.py" list "$@"
+        exec "$PYTHON_CMD" "$REPO_DIR/world_backup.py" list "$@"
         ;;
     restore)
         shift
-        exec python3 "$REPO_DIR/world_backup.py" restore "$@"
+        exec "$PYTHON_CMD" "$REPO_DIR/world_backup.py" restore "$@"
         ;;
     backup-help)
         shift
-        exec python3 "$REPO_DIR/world_backup.py" help
+        exec "$PYTHON_CMD" "$REPO_DIR/world_backup.py" help
         ;;
     curseforge|curseforge-install|add-mod|add-plugin|plugin)
         shift
-        exec python3 "$REPO_DIR/curseforge_install.py" "$@"
+        exec "$PYTHON_CMD" "$REPO_DIR/curseforge_install.py" "$@"
         ;;
 esac
 
@@ -69,6 +74,29 @@ START_TS=0
 REFRESH_SECONDS="${MCHOST_REFRESH_SECONDS:-2}"
 CPU_PREV_TOTAL=-1
 CPU_PREV_IDLE=-1
+UNAME_S="$(uname -s 2>/dev/null || printf 'Linux')"
+
+PYTHON_CMD="${MCHOST_PYTHON_BIN:-}"
+if [[ -z "$PYTHON_CMD" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+        PYTHON_CMD="python3"
+    elif command -v python >/dev/null 2>&1; then
+        PYTHON_CMD="python"
+    else
+        PYTHON_CMD="python3"
+    fi
+fi
+
+JAVA_CMD="${MCHOST_JAVA_BIN:-}"
+if [[ -z "$JAVA_CMD" ]]; then
+    if [[ -x "$REPO_DIR/.runtime/java21/bin/java" ]]; then
+        JAVA_CMD="$REPO_DIR/.runtime/java21/bin/java"
+    elif [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
+        JAVA_CMD="$JAVA_HOME/bin/java"
+    else
+        JAVA_CMD="java"
+    fi
+fi
 
 num() {
     local value="${1:-0}"
@@ -102,9 +130,34 @@ mem_kb() {
 
     if [[ -r /proc/meminfo ]]; then
         value="$(awk -v k="$key:" '$1==k {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    elif [[ "$UNAME_S" == "Darwin" ]]; then
+        if [[ "$key" == "MemTotal" ]]; then
+            local total_bytes=0
+            total_bytes="$(num "$(sysctl -n hw.memsize 2>/dev/null || printf '0')")"
+            value=$((total_bytes / 1024))
+        elif [[ "$key" == "MemAvailable" || "$key" == "MemFree" ]]; then
+            local page_size=0 pages_free=0 pages_inactive=0 pages_speculative=0
+            page_size="$(num "$(sysctl -n hw.pagesize 2>/dev/null || printf '0')")"
+            pages_free="$(num "$(vm_stat 2>/dev/null | awk '/Pages free/ {gsub(/[.]/,"",$3); print $3; exit}' || true)")"
+            pages_inactive="$(num "$(vm_stat 2>/dev/null | awk '/Pages inactive/ {gsub(/[.]/,"",$3); print $3; exit}' || true)")"
+            pages_speculative="$(num "$(vm_stat 2>/dev/null | awk '/Pages speculative/ {gsub(/[.]/,"",$3); print $3; exit}' || true)")"
+            value=$(((pages_free + pages_inactive + pages_speculative) * page_size / 1024))
+        fi
     fi
     value="$(num "${value:-0}")"
     printf '%s' "$value"
+}
+
+darwin_cpu_percent() {
+    local sample idle_percent cpu_percent
+    sample="$(top -l 2 -n 0 -s 1 2>/dev/null | grep 'CPU usage' | tail -n 1 || true)"
+    idle_percent="$(printf '%s\n' "$sample" | sed -nE 's/.*[,;[:space:]]([0-9]+([.][0-9]+)?)% idle.*/\1/p' | tail -n 1 || true)"
+    if [[ -n "$idle_percent" ]]; then
+        cpu_percent="$(awk -v idle="$idle_percent" 'BEGIN { value=100-idle; if (value<0) value=0; if (value>100) value=100; printf "%d", value }' 2>/dev/null || printf '0')"
+        num "$cpu_percent"
+    else
+        printf '0'
+    fi
 }
 
 read_cpu_ticks() {
@@ -206,28 +259,32 @@ render_dashboard() {
     seconds=$((elapsed % 60))
     printf -v uptime '%02d:%02d:%02d' "$hours" "$minutes" "$seconds"
 
-    total=0
-    idle=0
-    read -r total idle <<< "$(read_cpu_ticks)" || true
-    total="$(num "$total")"
-    idle="$(num "$idle")"
-
     local cpu_pct=0
-    if ((CPU_PREV_TOTAL >= 0)); then
-        dt=$((total - CPU_PREV_TOTAL))
-        di=$((idle - CPU_PREV_IDLE))
-        if ((dt > 0)); then
-            cpu_pct=$((100 * (dt - di) / dt))
-            if ((cpu_pct < 0)); then
-                cpu_pct=0
-            fi
-            if ((cpu_pct > 100)); then
-                cpu_pct=100
+    if [[ -r /proc/stat ]]; then
+        total=0
+        idle=0
+        read -r total idle <<< "$(read_cpu_ticks)" || true
+        total="$(num "$total")"
+        idle="$(num "$idle")"
+
+        if ((CPU_PREV_TOTAL >= 0)); then
+            dt=$((total - CPU_PREV_TOTAL))
+            di=$((idle - CPU_PREV_IDLE))
+            if ((dt > 0)); then
+                cpu_pct=$((100 * (dt - di) / dt))
+                if ((cpu_pct < 0)); then
+                    cpu_pct=0
+                fi
+                if ((cpu_pct > 100)); then
+                    cpu_pct=100
+                fi
             fi
         fi
+        CPU_PREV_TOTAL=$total
+        CPU_PREV_IDLE=$idle
+    elif [[ "$UNAME_S" == "Darwin" ]]; then
+        cpu_pct="$(num "$(darwin_cpu_percent)")"
     fi
-    CPU_PREV_TOTAL=$total
-    CPU_PREV_IDLE=$idle
 
     total_kb="$(mem_kb MemTotal)"
     avail_kb="$(mem_kb MemAvailable)"
@@ -299,7 +356,7 @@ if [[ ! -f "$SESSION_FILE" ]]; then
 
         case "$answer" in
             -login)
-                python3 "$REPO_DIR/control_panel.py"
+                "$PYTHON_CMD" "$REPO_DIR/control_panel.py"
                 break
                 ;;
             -exit|exit|quit)
@@ -313,7 +370,7 @@ if [[ ! -f "$SESSION_FILE" ]]; then
     done
 elif [[ ! -f "$HOST_READY_FILE" ]]; then
     # Stage B: signed in; complete Create Domain + World Creator in browser.
-    python3 "$REPO_DIR/control_panel.py"
+    "$PYTHON_CMD" "$REPO_DIR/control_panel.py"
 else
     # Stage C: world/domain ready; launch server + live telemetry.
     rm -f "$HOST_READY_FILE"
@@ -327,7 +384,7 @@ else
         chmod +x start.sh 2>/dev/null || true
         ./start.sh >> "$LIVE_LOG" 2>&1 &
     elif [[ -f server.jar ]]; then
-        java -Xms1G -Xmx2G -XX:+UseG1GC -jar server.jar --nogui >> "$LIVE_LOG" 2>&1 &
+        "$JAVA_CMD" -Xms1G -Xmx2G -XX:+UseG1GC -jar server.jar --nogui >> "$LIVE_LOG" 2>&1 &
     elif [[ -f PocketMine-MP.phar ]]; then
         php PocketMine-MP.phar >> "$LIVE_LOG" 2>&1 &
     else

@@ -15,3 +15,9 @@ backups/
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Downloaded local runtimes
+.runtime/
+
+# Windows generated live launcher
+server/.mchostserverown-live.cmd
